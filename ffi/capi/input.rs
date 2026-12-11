@@ -182,6 +182,11 @@ pub unsafe extern "C" fn servo_webview_notify_touch(
     // documented above.
     let webview = unsafe { &*webview };
 
+    if !x.is_finite() || !y.is_finite() {
+        warn!("invalid touch coordinates: ({x}, {y})");
+        return SERVO_INPUT_EVENT_ID_INVALID;
+    }
+
     let event_type = match event_type {
         value if value == ServoTouchEventType::Down as c_int => TouchEventType::Down,
         value if value == ServoTouchEventType::Move as c_int => TouchEventType::Move,
