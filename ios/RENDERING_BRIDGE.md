@@ -1,6 +1,6 @@
 # iOS Rendering Bridge — Engineering Notes
 
-## Current C API rendering surface
+## Current Servo rendering surface
 
 The current `ffi/capi/rendering_context.rs` exports only software rendering-context constructors:
 
@@ -11,9 +11,9 @@ The software path exposes pixels through readback and is useful for diagnostics 
 
 Servo's `RenderingContext` trait is a Rust-level OpenGL/GLES contract. Swift cannot implement a Rust trait object through the C ABI; an iOS implementation must live on the Rust side or behind a dedicated native adapter with opaque C handles.
 
-## Verified iOS build blocker: Surfman has no iOS backend
+## Verified iOS build blocker: Surfman 0.14.0 has no selected iOS backend
 
-The first iOS ARM64 CI attempt reached Cargo dependency compilation and failed inside `surfman 0.14.0`, before compiling the Servo C API changes:
+The iOS ARM64 workflow reaches Cargo dependency compilation and fails inside `surfman 0.14.0`, before compiling the Servo C API changes:
 
 ```
 error[E0433]: cannot find module or crate `default` in this scope
@@ -24,23 +24,44 @@ pub use default::device::{Adapter, Device};
 pub use default::surface::{NativeWidget, Surface, SurfaceTexture};
 ```
 
-The failure is not caused by the new C touch API. The current Surfman 0.14.0 platform list documents Windows, macOS, Linux/Unix and Android backends, but not iOS. Servo's paint crate also requests Surfman's `sm-x11` feature unconditionally; that feature is not an iOS backend and must not be mistaken for one.
+Source inspection of the exact `v0.14.0` tag identifies why:
 
-Consequences:
+- `build.rs` declares an `ios_platform` cfg alias, but no backend module or `default` re-export uses it.
+- `src/lib.rs` compiles `cgl` only for macOS.
+- `src/lib.rs` compiles `hardware_buffer` only for Android and OpenHarmony.
+- The Unix X11/Wayland path is gated by `free_unix`, which explicitly excludes Apple platforms. iOS therefore gets neither the Unix backend nor its `default` re-export.
+- The EGL bindings generated for Unix targets do not create an EGL backend. iOS does not gain a native EGL display/context by being classified as Unix.
+- Servo's `components/shared/paint/Cargo.toml` requests Surfman's `sm-x11` feature, but `sm-x11` cannot select an X11 backend on iOS because the `free_unix` condition is false.
 
-- Changing only the GitHub Actions runner, Rust toolchain, or iOS target installation cannot fix this.
-- Removing `sm-x11` alone is insufficient: Surfman still needs a platform-selected `default` implementation for iOS.
-- Do not mask this by skipping Surfman, forcing a software bitmap loop, or marking the cross-compile check as successful.
-- The current iOS ARM64 build is **blocked** until a real Surfman iOS backend (or a deliberate Servo rendering abstraction that avoids Surfman on iOS) is implemented.
+The failure is not caused by the new C touch API. Changing the Runner, Rust toolchain, or target installation cannot fix this. Removing `sm-x11` alone is also insufficient: Surfman still has no iOS `default` backend. Do not mask the failure with a no-op module, skip Surfman, or route ordinary frames through a full-screen software bitmap copy.
 
-## Required backend investigation and implementation
+## Backend decision: implement a real iOS GLES backend first
 
-Before changing Cargo features, map the complete Surfman usage in Servo's paint/WebRender integration and identify the minimum backend contract required by the pinned Servo revision. Then choose and implement one supported design:
+The current Servo/Surfman integration consumes OpenGL/GLES through `glow` and Surfman's `Device`/surface interfaces. A Metal-only implementation cannot be substituted into that interface: Metal requires a coordinated WebRender/Servo renderer change, not just a Surfman platform module.
 
-1. **Surfman iOS backend:** fork/vendor the pinned Surfman version and add target-gated iOS modules for connection, device, context and surface lifecycle. Integrate with UIKit-owned presentation surfaces and a supported Apple graphics API. Keep all platform objects and rendering calls on the owning render thread.
-2. **Renderer abstraction split:** if the current Servo paint/WebRender stack can support it without breaking WebGL/WebXR, isolate Surfman behind a platform abstraction and provide an iOS implementation. This must be a real renderer integration, not a compile-only stub.
+For the first native iOS bring-up, implement a target-gated EAGL backend in the pinned Surfman fork:
 
-The backend must define context creation/currentness, surface creation and resize, presentation, GL API access required by the pinned renderer, resource sharing/lifetime, and teardown. Confirm whether the existing WebRender path requires GLES/OpenGL semantics or can use a Metal implementation before selecting the API. Do not assume that an EAGL/CAEAGLLayer adapter can be dropped into Surfman 0.14.0: iOS support is not present in the current dependency.
+- Add `src/ios/` with `connection.rs`, `context.rs`, `device.rs`, `surface.rs`, and `mod.rs`.
+- Select it under `cfg(target_os = "ios")` and re-export its types as Surfman's `default` backend.
+- Use EAGL/OpenGL ES 3 where available; report `GLApi::GLES`.
+- Wrap the app-owned `CAEAGLLayer` as the widget surface. Allocate/bind framebuffer and color renderbuffer storage with the EAGL drawable API, and present through the EAGL context's renderbuffer presentation call.
+- Implement generic GPU-only offscreen surfaces and texture sharing with an EAGL sharegroup. Use `GL_TEXTURE_2D`; do not reuse macOS IOSurface/CGL texture-rectangle assumptions.
+- Keep context creation, currentness, surface mutation, presentation, and destruction on the owning render thread. UIKit view/layer lifetime must be retained and released on the correct thread.
+- Add iOS-targeted dependencies/framework links only under `cfg(target_os = "ios")`. Do not enable AppKit or macOS CGL dependencies for iOS.
+
+EAGL is deprecated by Apple. This is a compatibility bridge for the requested iOS 15/16-era device target, not the long-term renderer choice. Keep the backend boundary narrow so a future Metal/WebRender port can replace it. Before implementing, verify the exact EAGL availability and deployment-target behavior in the selected Xcode SDK; never claim the backend is complete based on a compile-only stub.
+
+## Backend contract that must be covered
+
+The implementation must satisfy every required method in Surfman 0.14.0's `Connection` and `Device` traits, not merely create an EAGL context. In particular:
+
+1. Connection creation, GL API reporting, adapter/device creation, and native-widget wrapping.
+2. Context descriptor creation, context/sharegroup creation, current/no-current transitions, proc-address lookup, and explicit destruction.
+3. Widget and generic surface creation, framebuffer metadata, resize, bind/unbind, presentation, texture wrapping, and explicit destruction.
+4. Correct ownership/thread-affinity for UIKit layer objects, EAGL contexts, renderbuffers, framebuffers, and shared textures.
+5. Error propagation instead of panics for expected platform failures.
+
+The first implementation should deliberately return a documented unsupported error for any surface-sharing mode that cannot yet be implemented safely; it must not silently claim support. Servo/WebRender requirements for those modes must be checked before that restriction is accepted.
 
 ## Proposed app/thread boundary
 
@@ -50,9 +71,9 @@ The backend must define context creation/currentness, surface creation and resiz
 - Frame-ready notifications wake the presentation path; do not run a permanent high-frequency timer while idle.
 - Expose only opaque handles and C-compatible values over the ABI. Never expose Rust trait objects or Rust-owned references to Swift.
 
-## Required C API work
+## Required C API work after the backend exists
 
-- Add a Rust-owned iOS rendering-context constructor only after the backend contract is implemented.
+- Add a Rust-owned iOS rendering-context constructor.
 - Add C ABI touch/pointer forwarding for UIKit touch phases, stable pointer IDs, coordinates, and cancellation.
 - Add explicit context resize, scale, visibility, suspend/resume, and teardown functions.
 - Add frame-ready and wake callbacks safe to signal from Servo worker threads; actual rendering work must execute on the context-owning thread.
