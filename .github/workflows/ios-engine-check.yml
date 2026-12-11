@@ -9,11 +9,12 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "components/**"
-      - "components/**"
       - "ffi/**"
       - "ports/**"
       - "support/**"
       - "ios/**"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
       - ".github/workflows/ios-engine-check.yml"
 
 permissions:
@@ -21,36 +22,48 @@ permissions:
 
 concurrency:
   group: ios-engine-check-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   ios-arm64:
     name: Build Servo C API for iOS arm64
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out Servo
+        uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Install iOS Rust target
-        run: rustup target add aarch64-apple-ios
+      - name: Install pinned Rust toolchain and iOS target
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt
+          rustup target add aarch64-apple-ios --toolchain 1.99.1
+          rustup override set 1.99.1
+          rustc --version
+          cargo --version
+
+      - name: Check Xcode toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          clang --version
 
       - name: Cache Rust build outputs
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: servo-ios-arm64-release
+          shared-key: servo-ios-arm64-release-rust-1.99.1
           cache-all-crates: true
 
-      - name: Show toolchain
+      - name: Validate Cargo workspace and C API package
         run: |
-          rustc --version
-          cargo --version
-          xcodebuild -version
+          cargo metadata --locked --format-version 1 --no-deps > /tmp/servo-metadata.json
+          cargo check --locked -p servo-capi --target aarch64-apple-ios
 
       - name: Build Servo C API for iOS device
         run: cargo build --locked --release -p servo-capi --target aarch64-apple-ios
 
-      - name: Verify static/dynamic library output
+      - name: Verify iOS library output
         run: |
           find target/aarch64-apple-ios/release -maxdepth 1 -type f \\( -name 'libservo_capi.a' -o -name 'libservo_capi.dylib' \\) -print
+          test -n "$(find target/aarch64-apple-ios/release -maxdepth 1 -type f \\( -name 'libservo_capi.a' -o -name 'libservo_capi.dylib' \\) -print -quit)"
