@@ -22,6 +22,8 @@ include = [
     "ServoKeyModifier",
     "ServoKeyState",
     "ServoMouseButtonAction",
+    "ServoTouchEventType",
+    "ServoTouchPointerType",
     "ServoWheelMode",
 ]
 
