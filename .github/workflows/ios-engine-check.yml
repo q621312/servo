@@ -1,0 +1,56 @@
+name: iOS Servo engine compile check
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ios-browser-bootstrap
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "components/**"
+      - "components/**"
+      - "ffi/**"
+      - "ports/**"
+      - "support/**"
+      - "ios/**"
+      - ".github/workflows/ios-engine-check.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-engine-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-arm64:
+    name: Build Servo C API for iOS arm64
+    runs-on: macos-14
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install iOS Rust target
+        run: rustup target add aarch64-apple-ios
+
+      - name: Cache Rust build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: servo-ios-arm64-release
+          cache-all-crates: true
+
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+          xcodebuild -version
+
+      - name: Build Servo C API for iOS device
+        run: cargo build --locked --release -p servo-capi --target aarch64-apple-ios
+
+      - name: Verify static/dynamic library output
+        run: |
+          find target/aarch64-apple-ios/release -maxdepth 1 -type f \\( -name 'libservo_capi.a' -o -name 'libservo_capi.dylib' \\) -print
