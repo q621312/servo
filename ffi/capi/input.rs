@@ -9,8 +9,8 @@ use std::str::FromStr;
 use log::warn;
 use servo_api::{
     Code, DevicePoint, InputEvent, InputEventResult, Key, KeyState, KeyboardEvent, Location,
-    Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, WebView,
-    WheelDelta, WheelEvent, WheelMode,
+    Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, TouchEvent,
+    TouchEventType, TouchId, TouchPointerType, WebView, WheelDelta, WheelEvent, WheelMode,
 };
 
 /// An opaque id for an input event sent to a `WebView`. It is passed to the
@@ -95,6 +95,28 @@ pub enum ServoWheelMode {
     Page,
 }
 
+/// The phase of a touch event sent to a `WebView`.
+#[repr(i32)]
+pub enum ServoTouchEventType {
+    /// A new touch point contacted the screen.
+    Down = 0,
+    /// An active touch point moved.
+    Move = 1,
+    /// A touch point was lifted from the screen.
+    Up = 2,
+    /// The system cancelled tracking of a touch point.
+    Cancel = 3,
+}
+
+/// The physical input type associated with a touch event.
+#[repr(i32)]
+pub enum ServoTouchPointerType {
+    /// A finger or other touch contact.
+    Touch = 0,
+    /// A stylus.
+    Pen = 1,
+}
+
 /// The modifier keys that can be active during a keyboard event, as bit
 /// flags that can be combined.
 #[derive(Clone, Copy)]
@@ -128,6 +150,67 @@ const MODIFIERS: [(ServoKeyModifier, Modifiers); 12] = [
     (ServoKeyModifier::Symbol, Modifiers::SYMBOL),
     (ServoKeyModifier::SymbolLock, Modifiers::SYMBOL_LOCK),
 ];
+
+/// Notifies the `WebView` about a touch point in device pixels relative to
+/// the top-left corner of the `WebView`.
+///
+/// Keep `touch_id` stable from `Down` through its matching `Move`, `Up`,
+/// or `Cancel` event. Multiple simultaneous contacts must use distinct IDs.
+/// On iOS, map each active `UITouch` identity to one stable integer ID.
+///
+/// Returns the input event ID, or `SERVO_INPUT_EVENT_ID_INVALID` if an
+/// argument is invalid and the event was not sent.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - `webview` is a valid, live `WebView` handle.
+/// - The call is made from the same thread that created the `WebView`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_webview_notify_touch(
+    webview: *mut WebView,
+    event_type: c_int,
+    touch_id: i32,
+    x: f32,
+    y: f32,
+    pointer_type: c_int,
+) -> ServoInputEventId {
+    assert!(!webview.is_null(), "webview pointer must not be null");
+
+    // SAFETY: The caller is assumed to uphold the safety requirements
+    // documented above.
+    let webview = unsafe { &*webview };
+
+    let event_type = match event_type {
+        value if value == ServoTouchEventType::Down as c_int => TouchEventType::Down,
+        value if value == ServoTouchEventType::Move as c_int => TouchEventType::Move,
+        value if value == ServoTouchEventType::Up as c_int => TouchEventType::Up,
+        value if value == ServoTouchEventType::Cancel as c_int => TouchEventType::Cancel,
+        _ => {
+            warn!("invalid touch event type value: {event_type}");
+            return SERVO_INPUT_EVENT_ID_INVALID;
+        },
+    };
+
+    let pointer_type = match pointer_type {
+        value if value == ServoTouchPointerType::Touch as c_int => TouchPointerType::Touch,
+        value if value == ServoTouchPointerType::Pen as c_int => TouchPointerType::Pen,
+        _ => {
+            warn!("invalid touch pointer type value: {pointer_type}");
+            return SERVO_INPUT_EVENT_ID_INVALID;
+        },
+    };
+
+    webview
+        .notify_input_event(InputEvent::Touch(TouchEvent::new(
+            event_type,
+            TouchId(touch_id),
+            DevicePoint::new(x, y).into(),
+            pointer_type,
+        )))
+        .into()
+}
 
 /// Notifies the `WebView` that the mouse moved to (`x`, `y`), in device
 /// pixels relative to the top left corner of the `WebView`.
